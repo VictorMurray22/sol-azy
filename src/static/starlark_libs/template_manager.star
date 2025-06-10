@@ -1,6 +1,6 @@
 # template_matcher.star
 
-# Templates dictionary using simplified 'path' notation
+# Templates dictionary using simplified 'idents' notation
 TEMPLATES = {}
 
 # check if ctx.accounts.authority.key != &token.owner
@@ -8,9 +8,9 @@ TEMPLATES["CHECK_CTX_ACCOUNT_AUTHORITY_KEY_TOKEN_OWNER"] = {
     "pattern": { 
         "cond": {
             "binary": {
-                "left": {"path": ["ctx", "accounts", "authority", "key"]},
+                "left": {"idents": ["ctx", "accounts", "authority", "key"]},
                 "op": "!=",
-                "right": {"path": ["token", "owner"]},
+                "right": {"idents": ["token", "owner"]},
             }
         }
     },
@@ -22,9 +22,9 @@ TEMPLATES["CHECK_SPLTOKEN_ID_CTX_ACCOUNT_AUTHORITY_KEY"] = {
     "pattern": { 
         "cond": {
             "binary": {
-                "left": {"path": ["spl_token", "ID"]},
+                "left": {"idents": ["spl_token", "ID"]},
                 "op": "!=",
-                "right": {"path": ["ctx", "accounts", "token_program", "key"]},
+                "right": {"idents": ["ctx", "accounts", "token_program", "key"]},
             }
         }
     },
@@ -36,7 +36,7 @@ TEMPLATES["CHECK_CTX_ACCOUNTS_AUTHORITY_ISSIGNER"] = {
     "pattern": { 
         "cond": {
             "field": {
-                "base": {"path": ["ctx", "accounts", "authority", "is_signer"]},
+                "base": {"idents": ["ctx", "accounts", "authority", "is_signer"]},
             }
         }
     },
@@ -48,13 +48,41 @@ TEMPLATES["CHECK_NOT_CTX_ACCOUNTS_AUTHORITY_ISSIGNER"] = {
     "pattern": { 
         "cond": {
             "unary": {
-                "expr": {"path": ["ctx", "accounts", "authority", "is_signer"]},
+                "expr": {"idents": ["ctx", "accounts", "authority", "is_signer"]},
                 "op": "!"
             }
         }
     },
     "priority_rule": ["op", "expr"],
 }
+
+# usecase example if ctx.accounts.user_a.key() == ctx.accounts.user_b.key()
+TEMPLATES["CHECK_CTX_ACCOUNTS_WILDCARD_KEY_EQ"] = {
+    "pattern": {
+        "cond": {
+            "binary": {
+                "left": {"idents": ["ctx", "accounts", "*"], "method": "key"},
+                "op": "==",
+                "right": {"idents": ["ctx", "accounts", "*"], "method": "key"},
+            }
+        }
+    },
+    "priority_rule": ["left", "op", "right"],
+}
+
+# check require_eq!(ctx.accounts.rent.key(), sysvar::rent::ID);
+TEMPLATES["REQUIRE_CTX_ACCOUNTS_RENT_KEY_SYSVAR_RENT_ID"] = {
+    "pattern": {
+        "macro": {
+                "path": {"idents": ["require_eq"]},
+                "tokens": {"idents": ["ctx", "accounts", "rent", "key", "sysvar", "rent", "ID"]},
+                "delimiter": "", # we don't use it for now
+                "semi_token": "", # we don't use it for now
+            }
+    },
+    "priority_rule": ["path", "tokens", "delimiter", "semi_token"],
+}
+
 
 def generate_symmetric_template(template):
     template = template.get("pattern", {})
@@ -96,17 +124,26 @@ def template_to_linear_pattern(template):
 
     def walk(node):
         if isinstance(node, dict):
-            keys = sorted(
-                node.keys(),
-                key=lambda k: (
-                    priority_rule.index(k) if k in priority_rule else len(priority_rule)
-                ),
-            )
+            keys = list(node.keys())
+            # Apply priority rule order explicitly for method/idents
+            if "idents" in keys and "method" in keys:
+                # in AST method node is declared BEFORE idents
+                keys = ["method", "idents"] + [k for k in keys if k not in ("method", "idents")]
+            else:
+                keys.sort(key=lambda k: (
+                        priority_rule.index(k) if k in priority_rule else len(priority_rule)
+                ))
+
             for key in keys:
                 value = node[key]
-                if key == "path":
+                if key == "idents":
                     for ident in value:
-                        pattern.append(("ident", ident))
+                        if ident == "*":
+                            pattern.append(("wildcard", "*"))
+                        else:
+                            pattern.append(("ident", ident))
+                elif key == "method":
+                    pattern.append(("method", value))
                 elif key == "op":
                     pattern.append(("op", value))
                 elif key == "ident":
@@ -128,22 +165,27 @@ def get_keys_from_pattern(pattern):
     return list(keys)
 
 def extract_info(
-    node: dict, pattern, priority_rule, result
+    node, pattern, priority_rule, result
 ):
-    
     pattern_keys = get_keys_from_pattern(pattern)
 
-    def _extract(n: dict):
-        # go into subnodes recursively to grab the infos
-        for k, v in n.items():
-            if k in pattern_keys:
-                result.append((k, v))
-            if k not in priority_rule and k not in pattern_keys:
-                if isinstance(v, dict):
-                    _extract(v)
-                elif isinstance(v, list):
-                    for item in v:
-                        _extract(item)
+    def _extract(n):
+        if isinstance(n, list):
+            for item in n:
+                _extract(item)
+        elif isinstance(n, dict):
+            # go into subnodes recursively to grab the infos
+            for k, v in n.items():
+                if k in pattern_keys:
+                    result.append((k, v))
+                if k not in priority_rule and k not in pattern_keys:
+                    if isinstance(v, dict):
+                        _extract(v)
+                    elif isinstance(v, list):
+                        for item in v:
+                            _extract(item)
+        else: # probably a str or int or bool but we don't need it at this step, otherwise the "if k in pattern_keys:" should have captured it
+            return
 
     for key in priority_rule:
         if key in node:
@@ -176,15 +218,27 @@ def extract_ast_to_sequence(node, pattern, priority_rule, template):
         seen.add(current_step)
 
         if isinstance(current, dict):
+            # TODO: maybe a more generic pattern matching than just 3 if case could be better but atm that is sufficient
             # atm we just check for pattern like {"cond": {"binary": ...}} or {"cond": {"unary": ...}} or {"cond": {"field": ...}}
             patt_found = False
             if len(template["pattern"].keys()) == 1:
                 first_pattern_key = list(template["pattern"].keys())[0]
                 current_patt = current.get(first_pattern_key, {})
-                if current_patt != {} and len(current_patt.keys()) == 1 and current_patt.keys() == template["pattern"][first_pattern_key].keys():
-                    second_pattern_key = list(current_patt.keys())[0]
-                    current_stmt = current_patt.get(second_pattern_key, {})
-                    if current_stmt != {} and len(current_patt.keys()) == 1 and current_stmt.keys() == template["pattern"][first_pattern_key][second_pattern_key].keys():
+                if current_patt != {} and current_patt.keys() == template["pattern"][first_pattern_key].keys():
+                    keys = sorted(
+                            list(current_patt.keys()),
+                            key=lambda k: (
+                                priority_rule.index(k) if k in priority_rule else len(priority_rule)
+                            ),
+                        )
+                    if keys == priority_rule:
+                        extract_info(current_patt, pattern, priority_rule, result)
+                        patt_found = True
+                    else:
+                        second_pattern_key = list(current_patt.keys())[0]
+                        current_stmt = current_patt.get(second_pattern_key, {})
+
+                    if not patt_found and current_stmt != {} and len(current_patt.keys()) == 1 and current_stmt.keys() == template["pattern"][first_pattern_key][second_pattern_key].keys():
                         keys = sorted(
                             list(current_stmt.keys()),
                             key=lambda k: (
@@ -203,6 +257,29 @@ def extract_ast_to_sequence(node, pattern, priority_rule, template):
                 stack.append(item)
     return result
 
+def match_tokens(pattern, tokens):
+    len_pattern = len(pattern)
+    len_tokens = len(tokens)
+
+    if len_pattern > len_tokens:
+        return False
+
+    for i in range(len_tokens - len_pattern + 1):
+        window = tokens[i:i+len_pattern]
+        match = True
+        for p, t in zip(pattern, window):
+            if p[0] == "wildcard":
+                if t[0] != "ident":  # wildcard only matches identifiers
+                    match = False
+                    break
+            elif p != t:
+                match = False
+                break
+        if match:
+            return True
+    return False
+
+
 def match_sequence_in_ast(
     ast, pattern, priority_rule, template
 ) -> bool:
@@ -212,11 +289,9 @@ def match_sequence_in_ast(
     len_pattern = len(pattern)
     len_tokens = len(tokens)
 
-    if len_tokens < len_pattern:
-        return False
     for idx_pattern in range(0, len_tokens - len_pattern + 1):
         _tokens = tokens[idx_pattern : idx_pattern + len_pattern]
-        if pattern == _tokens or (sym_pattern != None and sym_pattern in _tokens):
+        if match_tokens(pattern, _tokens) or (sym_pattern != None and match_tokens(sym_pattern, _tokens)):
             return True
     return False
 
@@ -226,11 +301,8 @@ def is_matching_template(ast, template_key):
     if not template:
         return False
 
-    # TODO: Why raw_node
-    current_node = ast["parent"]["raw_node"]
-
     return match_sequence_in_ast(
-        current_node, template_to_linear_pattern(template), template["priority_rule"], template
+        ast, template_to_linear_pattern(template), template["priority_rule"], template
     )
 
 template_manager = struct(
